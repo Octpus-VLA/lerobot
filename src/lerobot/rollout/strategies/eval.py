@@ -140,16 +140,28 @@ class EvalStrategy(RolloutStrategy):
         control_interval = interpolator.get_control_interval(fps)
 
         # Sim robots (e.g. SimSO101) accept a `render_images` flag to skip the
-        # camera render on ticks where the policy won't consume a fresh image
-        # anyway (SmolVLA-style n_obs_steps=1 policies only look at the image
-        # once per action-chunk boundary) — real hardware's get_observation()
-        # takes no such parameter, so this is a no-op there and never changes
+        # camera render on most ticks — real hardware's get_observation() takes
+        # no such parameter, so this is a no-op there and never changes
         # real-hardware behavior or timing.
+        #
+        # `interpolator.needs_new_action()` is NOT a usable proxy for "the
+        # policy needs a fresh image": with interpolation_multiplier=1 (the
+        # default — we use chunk_size for multi-step commitment instead) it's
+        # True every tick, so gating on it renders every tick anyway. Action
+        # chunking happens inside the policy/engine (every n_action_steps for
+        # sync, whenever the RTC queue drains to its threshold for async),
+        # neither of which is exposed to this loop. Rather than special-case
+        # both engines, render on a fixed cadence: fresh enough for either
+        # engine's cached observation to not be more than a few ticks stale,
+        # while cutting the dominant per-tick cost (osmesa render, ~150-350ms
+        # measured) by render_every_n_ticks.
         supports_render_flag = "render_images" in inspect.signature(robot.inner.get_observation).parameters
+        render_every_n_ticks = 5
 
         success = False
         success_step: int | None = None
         step = 0
+        tick = 0
         timestamp = 0.0
         start_t = time.perf_counter()
         max_steps = self.config.episode_steps
@@ -161,12 +173,17 @@ class EvalStrategy(RolloutStrategy):
                 break
 
             if supports_render_flag:
-                # Always render when recording (every frame needs a real image)
-                # or when the interpolator is about to consume a new action.
-                render_images = dataset is not None or interpolator.needs_new_action()
+                # Always render when recording (every frame needs a real image);
+                # otherwise only every render_every_n_ticks-th tick. `tick`
+                # increments every loop iteration unconditionally (unlike
+                # `step`, which only counts iterations that produced an
+                # action), so this actually cycles through 0..N-1 instead of
+                # potentially getting stuck on one value.
+                render_images = dataset is not None or tick % render_every_n_ticks == 0
                 obs = robot.get_observation(render_images=render_images)
             else:
                 obs = robot.get_observation()
+            tick += 1
             obs_processed = self._process_observation_and_notify(ctx.processors, obs)
 
             if self._handle_warmup(ctx.runtime.cfg.use_torch_compile, loop_start, control_interval):
