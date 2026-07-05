@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import inspect
 import json
 import logging
 import statistics
@@ -138,6 +139,14 @@ class EvalStrategy(RolloutStrategy):
         interpolator = self._interpolator
         control_interval = interpolator.get_control_interval(fps)
 
+        # Sim robots (e.g. SimSO101) accept a `render_images` flag to skip the
+        # camera render on ticks where the policy won't consume a fresh image
+        # anyway (SmolVLA-style n_obs_steps=1 policies only look at the image
+        # once per action-chunk boundary) — real hardware's get_observation()
+        # takes no such parameter, so this is a no-op there and never changes
+        # real-hardware behavior or timing.
+        supports_render_flag = "render_images" in inspect.signature(robot.inner.get_observation).parameters
+
         success = False
         success_step: int | None = None
         step = 0
@@ -151,7 +160,13 @@ class EvalStrategy(RolloutStrategy):
             if ctx.runtime.shutdown_event.is_set():
                 break
 
-            obs = robot.get_observation()
+            if supports_render_flag:
+                # Always render when recording (every frame needs a real image)
+                # or when the interpolator is about to consume a new action.
+                render_images = dataset is not None or interpolator.needs_new_action()
+                obs = robot.get_observation(render_images=render_images)
+            else:
+                obs = robot.get_observation()
             obs_processed = self._process_observation_and_notify(ctx.processors, obs)
 
             if self._handle_warmup(ctx.runtime.cfg.use_torch_compile, loop_start, control_interval):

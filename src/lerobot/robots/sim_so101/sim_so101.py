@@ -50,6 +50,10 @@ class SimSO101(Robot):
         self._model = None
         self._data = None
         self._renderers: dict[str, object] = {}
+        # Last rendered frame per camera, reused by get_observation(render_images=False)
+        # so callers that don't need a fresh image this tick can skip the (comparatively
+        # expensive, especially under osmesa/CPU rendering) render call.
+        self._last_images: dict[str, object] = {}
         self._actuator_ids: dict[str, int] = {}
         self._qpos_addr: dict[str, int] = {}
         self._gripper_range: tuple[float, float] | None = None
@@ -267,6 +271,9 @@ class SimSO101(Robot):
         # check_success / check_terminated stay consistent after a reset.
         if self._success_qpos_addr is not None:
             self._success_rest_z = float(self._data.qpos[self._success_qpos_addr + 2])
+        # Drop any cached frames from the previous episode so a render-skipping
+        # caller can't read a stale image from before the reset.
+        self._last_images.clear()
 
     @property
     def is_calibrated(self) -> bool:
@@ -279,7 +286,18 @@ class SimSO101(Robot):
         pass
 
     @check_if_not_connected
-    def get_observation(self) -> RobotObservation:
+    def get_observation(self, render_images: bool = True) -> RobotObservation:
+        """Read joint state (always fresh) and camera images.
+
+        ``render_images=False`` skips the MuJoCo render call and reuses the
+        last-rendered frame per camera instead — real hardware has no equivalent
+        (camera capture is cheap there), so this is a sim-only optimization for
+        callers that already know they won't use a fresh image this tick (e.g. a
+        rollout loop only needs a new image once per action-chunk boundary, not
+        every control tick). Joint state is unaffected either way. The first
+        request for a given camera always renders once, regardless of the flag,
+        so a cached frame is never returned before one exists.
+        """
         obs: dict = {}
         for motor in BODY_MOTORS:
             rad = float(self._data.qpos[self._qpos_addr[motor]])
@@ -287,8 +305,13 @@ class SimSO101(Robot):
         obs[f"{GRIPPER}.pos"] = self._gripper_sim_to_robot(float(self._data.qpos[self._qpos_addr[GRIPPER]]))
 
         for key, renderer in self._renderers.items():
-            renderer.update_scene(self._data, camera=self.config.cameras[key].mujoco_name)
-            obs[key] = renderer.render()  # (H, W, 3) uint8
+            if render_images or key not in self._last_images:
+                renderer.update_scene(self._data, camera=self.config.cameras[key].mujoco_name)
+                # .copy(): Renderer.render() reuses an internal buffer, so the
+                # cached frame must be a real copy or the next render() call
+                # (even for a different camera) would silently mutate it.
+                self._last_images[key] = renderer.render().copy()  # (H, W, 3) uint8
+            obs[key] = self._last_images[key]
 
         return obs
 
