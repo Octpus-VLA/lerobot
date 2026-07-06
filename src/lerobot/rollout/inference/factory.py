@@ -61,7 +61,19 @@ class InferenceEngineConfig(draccus.ChoiceRegistry, abc.ABC):
 @InferenceEngineConfig.register_subclass("sync")
 @dataclass
 class SyncInferenceConfig(InferenceEngineConfig):
-    """Inline synchronous inference (one policy call per control tick)."""
+    """Inline synchronous inference (one policy call per control tick).
+
+    Sync has no inference-latency gap (the caller blocks until the policy call
+    returns), but a generated action chunk is still executed open-loop for
+    ``n_action_steps`` ticks before the policy re-observes — the target can
+    still drift during that window. The optional predictor compensates for
+    *that* drift (not inference latency): see ``sync.SyncInferenceEngine``.
+    """
+
+    # Optional overhead cube-position predictor (time-advanced observation).
+    # Disabled by default; enable with ``--inference.predictor.enabled=true`` and
+    # set the overhead camera via ``--inference.predictor.camera=overall``.
+    predictor: PredictorConfig = field(default_factory=PredictorConfig)
 
 
 @InferenceEngineConfig.register_subclass("rtc")
@@ -114,6 +126,8 @@ def create_inference_engine(
             task=task,
             device=device,
             robot_type=robot_wrapper.robot_type,
+            fps=fps,
+            predictor_config=config.predictor,
         )
     if isinstance(config, RTCInferenceConfig):
         return RTCInferenceEngine(

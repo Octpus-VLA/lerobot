@@ -24,7 +24,10 @@ import torch
 
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.utils import make_robot_action, prepare_observation_for_inference
+from lerobot.predictors import PredictorConfig
+from lerobot.predictors.shift import shift_cube_in_frame
 from lerobot.processor import PolicyProcessorPipeline
+from lerobot.utils.constants import ACTION
 
 from .base import InferenceEngine
 
@@ -64,6 +67,8 @@ class SyncInferenceEngine(InferenceEngine):
         task: str,
         device: str | None,
         robot_type: str,
+        fps: float | None = None,
+        predictor_config: PredictorConfig | None = None,
     ) -> None:
         self._policy = policy
         self._preprocessor = preprocessor
@@ -73,6 +78,35 @@ class SyncInferenceEngine(InferenceEngine):
         self._task = task
         self._device = torch.device(device or "cpu")
         self._robot_type = robot_type
+
+        # Optional overhead cube predictor. Unlike RTC, sync has no inference-
+        # latency gap to compensate for (the caller blocks until select_action
+        # returns) — what it *does* have is chunk-execution drift: a generated
+        # chunk is executed open-loop for n_action_steps ticks before the next
+        # re-observe, and the target can move throughout that window. So the
+        # lead here is half the chunk's own duration (centers the compensation
+        # on the chunk's midpoint), not a measured latency.
+        self._predictor = None
+        self._predictor_camera: str | None = None
+        self._lead_s = 0.0
+        if predictor_config is not None and predictor_config.enabled:
+            if predictor_config.mode != "image_shift":
+                raise ValueError(
+                    f"SyncInferenceEngine predictor only supports mode='image_shift', "
+                    f"got {predictor_config.mode!r} (latent modes need the RTC engine)."
+                )
+            self._predictor = predictor_config.make()
+            self._predictor_camera = predictor_config.camera
+            n_action_steps = getattr(policy.config, "n_action_steps", 1)
+            if fps:
+                self._lead_s = 0.5 * n_action_steps / fps
+            logger.info(
+                "Sync predictor enabled (camera=%s, n_action_steps=%d, lead_s=%.3f)",
+                self._predictor_camera,
+                n_action_steps,
+                self._lead_s,
+            )
+
         logger.info(
             "SyncInferenceEngine initialized (device=%s, action_keys=%d)",
             self._device,
@@ -102,6 +136,8 @@ class SyncInferenceEngine(InferenceEngine):
         # ``obs_frame`` fresh per tick via ``build_dataset_frame``, so the
         # tensor/array values are not shared with any other reader.
         observation = copy(obs_frame)
+        if self._predictor is not None and self._about_to_replan():
+            observation = self._time_advanced_obs(observation)
         autocast_ctx = (
             torch.autocast(device_type=self._device.type)
             if self._device.type == "cuda" and self._policy.config.use_amp
@@ -120,3 +156,42 @@ class SyncInferenceEngine(InferenceEngine):
         # the returned tensor uniformly across backends.
         action_dict = make_robot_action(action_tensor, self._dataset_features)
         return torch.tensor([action_dict[k] for k in self._ordered_action_keys])
+
+    def _about_to_replan(self) -> bool:
+        """True if the policy's action queue is empty (this call will generate a new chunk).
+
+        Reaches into the policy's own action queue (as RTC's engine reaches
+        into its ``ActionQueue``) rather than calling ``select_action`` twice.
+        Policies without a ``_queues[ACTION]`` deque (not all chunking
+        policies use this exact attribute) are treated as "always fresh" —
+        the predictor then never fires rather than risk shifting a frame the
+        policy won't actually use to replan.
+        """
+        queues = getattr(self._policy, "_queues", None)
+        if not queues or ACTION not in queues:
+            return False
+        return len(queues[ACTION]) == 0
+
+    def _time_advanced_obs(self, obs: dict) -> dict:
+        """Advance the cube in the RGB frame by half the upcoming chunk's duration.
+
+        Same mechanism as RTC's image_shift mode (see ``rtc.RTCInferenceEngine.
+        _time_advanced_obs``), but the lead time compensates for chunk-execution
+        drift instead of inference latency. Falls back to the original ``obs``
+        when the frame is missing or the cube isn't tracked yet.
+        """
+        frame = obs.get(self._predictor_camera)
+        if frame is None or self._lead_s <= 0:
+            return obs
+        try:
+            output = self._predictor(frame)
+            if output.center_px is None or output.velocity_px_s is None:
+                return obs
+            offset = (output.velocity_px_s[0] * self._lead_s, output.velocity_px_s[1] * self._lead_s)
+            shifted = shift_cube_in_frame(frame, self._predictor.red_mask(frame), offset)
+        except Exception as e:  # noqa: BLE001 - predictor must never crash the sync loop
+            logger.debug("Sync predictor skipped frame: %s", e)
+            return obs
+        advanced = dict(obs)
+        advanced[self._predictor_camera] = shifted
+        return advanced
