@@ -211,6 +211,11 @@ class ImageTransformsConfig:
                 type="RandomAffine",
                 kwargs={"degrees": (-5.0, 5.0), "translate": (0.05, 0.05)},
             ),
+            "noise": ImageTransformConfig(
+                weight=1.0,
+                type="GaussianNoise",
+                kwargs={"sigma": 0.04, "clip": True},
+            ),
         }
     )
 
