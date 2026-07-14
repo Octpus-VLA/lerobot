@@ -51,6 +51,7 @@ class DatasetReader:
         delta_timestamps: dict[str, list[float]] | None,
         image_transforms: Callable | None,
         return_uint8: bool = False,
+        state_noise_std: float = 0.0,
     ):
         """Initialize the reader with metadata, filtering, and transform config.
 
@@ -68,6 +69,10 @@ class DatasetReader:
                 relative timestamp offsets for temporal context windows.
             image_transforms: Optional torchvision v2 transform applied to
                 visual features.
+            state_noise_std: Std-dev of zero-mean Gaussian noise added to
+                observation.state at read time (sim2real robustness, mirrors
+                image_transforms — see LeRobotDataset.set_state_noise_std). 0.0
+                (default) is a no-op.
         """
         self._meta = meta
         self.root = root
@@ -76,6 +81,7 @@ class DatasetReader:
         self._video_backend = video_backend
         self._image_transforms = image_transforms
         self._return_uint8 = return_uint8
+        self._state_noise_std = state_noise_std
 
         self.hf_dataset: datasets.Dataset | None = None
         self._absolute_to_relative_idx: dict[int, int] | None = None
@@ -290,6 +296,10 @@ class DatasetReader:
             image_keys = self._meta.camera_keys
             for cam in image_keys:
                 item[cam] = self._image_transforms(item[cam])
+
+        if self._state_noise_std > 0.0 and "observation.state" in item:
+            state = item["observation.state"]
+            item["observation.state"] = state + torch.randn_like(state) * self._state_noise_std
 
         # Add task as a string
         task_idx = item["task_index"].item()
