@@ -61,6 +61,7 @@ class SimSO101(Robot):
         self._success_qpos_addr: int | None = None
         self._success_dofadr: int | None = None
         self._success_rest_z: float | None = None
+        self._tcp_site_id: int | None = None
         self._box_bounds: tuple[float, float, float, float, float] | None = None
         self._belt_qpos_addr: int | None = None
         # Cached at connect() so reset() can re-apply the per-episode start state
@@ -186,6 +187,11 @@ class SimSO101(Robot):
             self._renderers[key] = mujoco.Renderer(self._model, height=cam.height, width=cam.width)
 
         mujoco.mj_forward(self._model, self._data)
+
+        # Gripper TCP site, for get_tracking_state() (eval-only quantitative metrics
+        # like gripper-cube distance). Optional: sites-less MJCFs just get no tracking.
+        tcp_site_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SITE, "gripperframe")
+        self._tcp_site_id = tcp_site_id if tcp_site_id >= 0 else None
 
         if self.config.success is not None:
             body_name = self.config.success.body_name
@@ -359,6 +365,22 @@ class SimSO101(Robot):
         # default: "lift"
         z = float(self._data.qpos[addr + 2])
         return (z - self._success_rest_z) >= self.config.success.height_m
+
+    @check_if_not_connected
+    def get_tracking_state(self) -> dict[str, tuple[float, float, float]] | None:
+        """World-frame gripper TCP position and tracked-body (e.g. cube) position,
+        for eval-only quantitative tracking metrics (gripper-cube distance, path
+        smoothness — see EvalStrategy). Privileged sim-state, like check_success();
+        never exposed through get_observation(). Returns None if either the
+        'gripperframe' site or a tracked body (SimSO101Config.success) is missing.
+        """
+        if self._tcp_site_id is None or self._success_qpos_addr is None:
+            return None
+        addr = self._success_qpos_addr
+        return {
+            "tcp_pos": tuple(float(v) for v in self._data.site_xpos[self._tcp_site_id]),
+            "tracked_body_pos": tuple(float(self._data.qpos[addr + i]) for i in range(3)),
+        }
 
     @check_if_not_connected
     def check_terminated(self) -> bool:
