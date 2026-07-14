@@ -31,6 +31,7 @@ import json
 import logging
 import statistics
 import time
+from collections import deque
 
 from lerobot.datasets import VideoEncodingManager
 from lerobot.utils.constants import ACTION, OBS_STR
@@ -48,6 +49,17 @@ def _euclidean(a: tuple[float, float, float], b: tuple[float, float, float]) -> 
     return sum((x - y) ** 2 for x, y in zip(a, b, strict=True)) ** 0.5
 
 
+def _jerk_magnitude(last_four_positions: "deque[tuple[float, float, float]]", dt: float) -> float:
+    """Magnitude of jerk (d(acceleration)/dt, i.e. rate of change of TCP
+    acceleration — a smoothness/"shakiness" indicator) from the last 4 evenly
+    spaced (by `dt`, the nominal control interval) TCP positions, via the
+    standard 3rd-order finite-difference stencil: p[i] - 3p[i-1] + 3p[i-2] - p[i-3].
+    """
+    p3, p2, p1, p0 = last_four_positions  # oldest -> newest
+    jerk = tuple((c - 3 * b + 3 * a - o) / dt**3 for c, b, a, o in zip(p0, p1, p2, p3, strict=True))
+    return sum(v**2 for v in jerk) ** 0.5
+
+
 @dataclasses.dataclass
 class EpisodeResult:
     episode: int
@@ -62,6 +74,7 @@ class EpisodeResult:
     min_gripper_object_dist_m: float | None = None
     final_gripper_object_dist_m: float | None = None
     tcp_path_length_m: float | None = None
+    mean_jerk_mag: float | None = None
 
 
 class EvalStrategy(RolloutStrategy):
@@ -180,6 +193,8 @@ class EvalStrategy(RolloutStrategy):
         gripper_object_dists: list[float] = []
         tcp_path_length = 0.0
         prev_tcp_pos: tuple[float, float, float] | None = None
+        tcp_pos_history: deque[tuple[float, float, float]] = deque(maxlen=4)
+        jerk_mags: list[float] = []
 
         while timestamp < self.config.episode_time_s and (max_steps is None or step < max_steps):
             loop_start = time.perf_counter()
@@ -223,6 +238,9 @@ class EvalStrategy(RolloutStrategy):
                     if prev_tcp_pos is not None:
                         tcp_path_length += _euclidean(tcp_pos, prev_tcp_pos)
                     prev_tcp_pos = tcp_pos
+                    tcp_pos_history.append(tcp_pos)
+                    if len(tcp_pos_history) == 4:
+                        jerk_mags.append(_jerk_magnitude(tcp_pos_history, control_interval))
 
             # Robot-driven early termination (e.g. sim: the cube left the belt).
             # Checked after success so a place-in-box settle can register first.
@@ -243,6 +261,7 @@ class EvalStrategy(RolloutStrategy):
             min_gripper_object_dist_m=min(gripper_object_dists) if gripper_object_dists else None,
             final_gripper_object_dist_m=gripper_object_dists[-1] if gripper_object_dists else None,
             tcp_path_length_m=tcp_path_length if gripper_object_dists else None,
+            mean_jerk_mag=statistics.mean(jerk_mags) if jerk_mags else None,
         )
 
     def _get_tracking_state(self, robot) -> dict[str, tuple[float, float, float]] | None:
@@ -308,6 +327,7 @@ class EvalStrategy(RolloutStrategy):
             "mean_gripper_object_dist_m": self._aggregate_tracking("mean_gripper_object_dist_m"),
             "mean_min_gripper_object_dist_m": self._aggregate_tracking("min_gripper_object_dist_m"),
             "mean_tcp_path_length_m": self._aggregate_tracking("tcp_path_length_m"),
+            "mean_jerk_mag": self._aggregate_tracking("mean_jerk_mag"),
             "episodes": [dataclasses.asdict(r) for r in self._results],
         }
         with open(path, "w") as f:
