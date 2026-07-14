@@ -44,12 +44,24 @@ from .core import RolloutStrategy, safe_push_to_hub, send_next_action
 logger = logging.getLogger(__name__)
 
 
+def _euclidean(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return sum((x - y) ** 2 for x, y in zip(a, b, strict=True)) ** 0.5
+
+
 @dataclasses.dataclass
 class EpisodeResult:
     episode: int
     success: bool
     success_step: int | None
     num_steps: int
+    # Quantitative tracking metrics (gripper TCP vs. the tracked body, e.g. the cube)
+    # — only populated when the robot implements get_tracking_state() (currently
+    # SimSO101 only; real hardware has no privileged object pose, so these stay
+    # None there). None values are omitted from aggregate stats, not treated as 0.
+    mean_gripper_object_dist_m: float | None = None
+    min_gripper_object_dist_m: float | None = None
+    final_gripper_object_dist_m: float | None = None
+    tcp_path_length_m: float | None = None
 
 
 class EvalStrategy(RolloutStrategy):
@@ -165,6 +177,9 @@ class EvalStrategy(RolloutStrategy):
         timestamp = 0.0
         start_t = time.perf_counter()
         max_steps = self.config.episode_steps
+        gripper_object_dists: list[float] = []
+        tcp_path_length = 0.0
+        prev_tcp_pos: tuple[float, float, float] | None = None
 
         while timestamp < self.config.episode_time_s and (max_steps is None or step < max_steps):
             loop_start = time.perf_counter()
@@ -201,6 +216,13 @@ class EvalStrategy(RolloutStrategy):
                 if not success and self._check_success(robot):
                     success = True
                     success_step = step
+                tracking = self._get_tracking_state(robot)
+                if tracking is not None:
+                    tcp_pos = tracking["tcp_pos"]
+                    gripper_object_dists.append(_euclidean(tcp_pos, tracking["tracked_body_pos"]))
+                    if prev_tcp_pos is not None:
+                        tcp_path_length += _euclidean(tcp_pos, prev_tcp_pos)
+                    prev_tcp_pos = tcp_pos
 
             # Robot-driven early termination (e.g. sim: the cube left the belt).
             # Checked after success so a place-in-box settle can register first.
@@ -212,7 +234,23 @@ class EvalStrategy(RolloutStrategy):
                 precise_sleep(sleep_t)
             timestamp = time.perf_counter() - start_t
 
-        return EpisodeResult(episode=episode, success=success, success_step=success_step, num_steps=step)
+        return EpisodeResult(
+            episode=episode,
+            success=success,
+            success_step=success_step,
+            num_steps=step,
+            mean_gripper_object_dist_m=statistics.mean(gripper_object_dists) if gripper_object_dists else None,
+            min_gripper_object_dist_m=min(gripper_object_dists) if gripper_object_dists else None,
+            final_gripper_object_dist_m=gripper_object_dists[-1] if gripper_object_dists else None,
+            tcp_path_length_m=tcp_path_length if gripper_object_dists else None,
+        )
+
+    def _get_tracking_state(self, robot) -> dict[str, tuple[float, float, float]] | None:
+        """Optional robot hook (currently SimSO101 only) exposing privileged gripper
+        TCP / tracked-object world positions for quantitative tracking metrics. Real
+        hardware has no equivalent, so this is a no-op there (None every call)."""
+        get_state = getattr(robot.inner, "get_tracking_state", None)
+        return get_state() if get_state is not None else None
 
     def _check_terminated(self, robot) -> bool:
         """Optional robot hook to end an episode early. Robots without a
@@ -242,13 +280,22 @@ class EvalStrategy(RolloutStrategy):
         success_rate = len(successes) / n
         steps = [r.success_step for r in successes]
         mean_step = statistics.mean(steps) if steps else None
+        mean_dist = self._aggregate_tracking("mean_gripper_object_dist_m")
         logger.info(
-            "Eval summary: success_rate=%.2f (%d/%d) mean_success_step=%s",
+            "Eval summary: success_rate=%.2f (%d/%d) mean_success_step=%s%s",
             success_rate,
             len(successes),
             n,
             f"{mean_step:.1f}" if mean_step is not None else "n/a",
+            f" mean_gripper_object_dist_m={mean_dist:.4f}" if mean_dist is not None else "",
         )
+
+    def _aggregate_tracking(self, field: str) -> float | None:
+        """Mean of an EpisodeResult tracking field across episodes where it was
+        populated (None on robots without get_tracking_state(), e.g. real hardware —
+        excluded rather than treated as 0)."""
+        values = [v for r in self._results if (v := getattr(r, field)) is not None]
+        return statistics.mean(values) if values else None
 
     def _write_summary(self, path: str) -> None:
         n = len(self._results)
@@ -258,6 +305,9 @@ class EvalStrategy(RolloutStrategy):
             "num_episodes": n,
             "success_rate": len(successes) / n if n else 0.0,
             "mean_success_step": statistics.mean(steps) if steps else None,
+            "mean_gripper_object_dist_m": self._aggregate_tracking("mean_gripper_object_dist_m"),
+            "mean_min_gripper_object_dist_m": self._aggregate_tracking("min_gripper_object_dist_m"),
+            "mean_tcp_path_length_m": self._aggregate_tracking("tcp_path_length_m"),
             "episodes": [dataclasses.asdict(r) for r in self._results],
         }
         with open(path, "w") as f:
