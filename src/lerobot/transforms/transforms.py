@@ -201,8 +201,16 @@ class ImageTransformsConfig:
                 type="ColorJitter",
                 kwargs={"hue": (-0.05, 0.05)},
             ),
+            # weight=0.0 (disabled): SharpnessJitter's adjust_sharpness -> conv2d hits
+            # an oneDNN/Xbyak JIT crash ("label is too far" / "bad err=3 in
+            # Xbyak::Error") inside DataLoader worker processes on this project's
+            # aarch64 training node — reproduced during a real training run with
+            # image_transforms.enable=true, not reproducible with a single-process
+            # single-call smoke test, so likely a JIT-cache thread-safety issue
+            # specific to the multi-worker DataLoader context. Left in place (not
+            # deleted) in case a future torchvision/oneDNN version fixes it.
             "sharpness": ImageTransformConfig(
-                weight=1.0,
+                weight=0.0,
                 type="SharpnessJitter",
                 kwargs={"sharpness": (0.5, 1.5)},
             ),
