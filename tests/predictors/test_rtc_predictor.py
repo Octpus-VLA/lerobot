@@ -58,6 +58,7 @@ def _engine_with_predictor(
     eng._predictor = predictor
     eng._predictor_camera = camera
     eng._predictor_mode = "image_shift"
+    eng._predictor_lead_s = 0.0
     eng._gate_on_grasp = gate_on_grasp
     eng._gate_gripper_key = gate_gripper_key
     eng._gate_gripper_closed = gate_gripper_closed
