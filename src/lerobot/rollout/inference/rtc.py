@@ -145,7 +145,12 @@ class RTCInferenceEngine(InferenceEngine):
         # the rest of the episode (cleared on reset()).
         self._gate_on_grasp: bool = False
         self._gate_gripper_key: str = "gripper.pos"
+        self._gate_gripper_open: float = 55.0
         self._gate_gripper_closed: float = 50.0
+        # Grasp is an open-then-close transition: arm only after the gripper first
+        # opens (so the home pose's start-closed gripper can't latch), then latch
+        # on the following close.
+        self._gripper_armed: bool = False
         self._grasp_latched: bool = False
         if predictor_config is not None and predictor_config.enabled:
             self._predictor_camera = predictor_config.camera
@@ -155,6 +160,7 @@ class RTCInferenceEngine(InferenceEngine):
             self._flow_motion_threshold = predictor_config.flow_motion_threshold
             self._gate_on_grasp = predictor_config.gate_on_grasp
             self._gate_gripper_key = predictor_config.gate_gripper_key
+            self._gate_gripper_open = predictor_config.gate_gripper_open
             self._gate_gripper_closed = predictor_config.gate_gripper_closed
             if self._predictor_mode == "latent_flow":
                 self._flow_estimator = predictor_config.make_flow()
@@ -172,12 +178,13 @@ class RTCInferenceEngine(InferenceEngine):
             logger.info(
                 "RTC overhead predictor enabled: camera=%s mode=%s lead_s=%.3f "
                 "(time-advanced observation; advance = latency + lead_s); "
-                "gate_on_grasp=%s (%s < %.1f -> stop predicting)",
+                "gate_on_grasp=%s (%s opens >=%.1f then closes <%.1f -> stop predicting)",
                 predictor_config.camera,
                 self._predictor_mode,
                 self._predictor_lead_s,
                 self._gate_on_grasp,
                 self._gate_gripper_key,
+                self._gate_gripper_open,
                 self._gate_gripper_closed,
             )
 
@@ -287,6 +294,7 @@ class RTCInferenceEngine(InferenceEngine):
         if self._action_queue is not None:
             self._action_queue.clear()
         # Clear the grasp gate so the next episode predicts from the approach again.
+        self._gripper_armed = False
         self._grasp_latched = False
         # Rebuild the predictor / flow estimator so per-episode state (previous
         # frame, cube track) is cleared.
@@ -321,24 +329,38 @@ class RTCInferenceEngine(InferenceEngine):
         The predictor advances the cube along its *belt-relative* velocity, which
         is only valid while the cube is still on the belt. Once the gripper closes
         around it the cube is carried by the arm, so continuing to shift it corrupts
-        the frame and confuses the place phase. When ``gate_on_grasp`` is set, the
-        first time ``gate_gripper_key`` drops below ``gate_gripper_closed`` we treat
-        the cube as grasped and latch the predictor OFF for the rest of the episode
-        (the latch clears on :meth:`reset`). Returns True (predict) otherwise.
+        the frame and confuses the place phase. When ``gate_on_grasp`` is set we
+        detect the grasp as an *open-then-close* transition of ``gate_gripper_key``:
+        the gate first *arms* when the gripper opens past ``gate_gripper_open`` (the
+        approach open) and only then latches the predictor OFF the moment it drops
+        below ``gate_gripper_closed``. Requiring the open first is what stops the
+        latch from firing at episode start, where the home pose already holds the
+        gripper closed (``gripper.pos`` ~0) before any grasp. The latch holds for the
+        rest of the episode (cleared on :meth:`reset`). Returns True (predict) otherwise.
         """
         if not self._gate_on_grasp:
             return True
         if self._grasp_latched:
             return False
         grip = obs.get(self._gate_gripper_key)
-        if grip is not None and float(grip) < self._gate_gripper_closed:
+        if grip is None:
+            return True
+        grip = float(grip)
+        if not self._gripper_armed:
+            # Arm on the approach open; keep predicting until then (this ignores the
+            # start-closed home pose).
+            if grip >= self._gate_gripper_open:
+                self._gripper_armed = True
+            return True
+        if grip < self._gate_gripper_closed:
             self._grasp_latched = True
             logger.info(
-                "RTC predictor gated OFF: %s=%.1f < %.1f -> cube grasped; "
-                "prediction stopped for the rest of the episode.",
+                "RTC predictor gated OFF: %s=%.1f < %.1f after opening past %.1f "
+                "-> cube grasped; prediction stopped for the rest of the episode.",
                 self._gate_gripper_key,
-                float(grip),
+                grip,
                 self._gate_gripper_closed,
+                self._gate_gripper_open,
             )
             return False
         return True

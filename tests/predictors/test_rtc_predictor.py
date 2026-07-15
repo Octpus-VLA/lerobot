@@ -52,6 +52,7 @@ def _engine_with_predictor(
     *,
     gate_on_grasp=False,
     gate_gripper_key="gripper.pos",
+    gate_gripper_open=55.0,
     gate_gripper_closed=50.0,
 ) -> RTCInferenceEngine:
     eng = object.__new__(RTCInferenceEngine)
@@ -61,7 +62,9 @@ def _engine_with_predictor(
     eng._predictor_lead_s = 0.0
     eng._gate_on_grasp = gate_on_grasp
     eng._gate_gripper_key = gate_gripper_key
+    eng._gate_gripper_open = gate_gripper_open
     eng._gate_gripper_closed = gate_gripper_closed
+    eng._gripper_armed = False
     eng._grasp_latched = False
     return eng
 
@@ -123,21 +126,40 @@ def test_gate_predicts_while_gripper_open():
     assert advanced["overall"][20:30, 30:40, 0].min() == 255  # cube was shifted -> predicting
 
 
-def test_gate_latches_off_once_gripper_closes():
+def test_gate_keeps_predicting_when_starting_closed_before_any_open():
+    # Home pose starts with the gripper closed (gripper.pos ~0) BEFORE any grasp;
+    # the gate must not latch until the gripper has first opened for the approach.
+    pred = _ScriptedPredictor(
+        PredictorOutput(target_visible=True, center_px=(14.5, 24.5), velocity_px_s=(200.0, 0.0))
+    )
+    eng = _engine_with_predictor(pred, gate_on_grasp=True)
+    advanced = eng._time_advanced_obs(_moving_cube_obs(grip=0.0), delay=2, time_per_chunk=0.05)
+    assert advanced["overall"][20:30, 30:40, 0].min() == 255  # still predicting at start-closed
+
+
+def test_gate_latches_off_only_after_open_then_close():
     pred = _ScriptedPredictor(
         PredictorOutput(target_visible=True, center_px=(14.5, 24.5), velocity_px_s=(200.0, 0.0))
     )
     eng = _engine_with_predictor(pred, gate_on_grasp=True)
 
-    # Gripper closed past the threshold -> predictor gated OFF (frame untouched).
-    closed = _moving_cube_obs(grip=20.0)
-    assert eng._time_advanced_obs(closed, delay=2, time_per_chunk=0.05) is closed
-    assert pred.calls == 0
+    # Start closed (home pose): predicting, not yet armed.
+    start = _moving_cube_obs(grip=0.0)
+    assert eng._time_advanced_obs(start, delay=2, time_per_chunk=0.05) is not start
 
-    # Latch holds for the rest of the episode even if the gripper re-opens.
+    # Approach opens the gripper -> arm the gate (still predicting).
+    opened = _moving_cube_obs(grip=70.0)
+    assert eng._time_advanced_obs(opened, delay=2, time_per_chunk=0.05) is not opened
+
+    # Grasp closes -> latch OFF (frame untouched from here on).
+    grasped = _moving_cube_obs(grip=20.0)
+    calls_before = pred.calls
+    assert eng._time_advanced_obs(grasped, delay=2, time_per_chunk=0.05) is grasped
+
+    # Latch holds even if the gripper re-opens later.
     reopened = _moving_cube_obs(grip=70.0)
     assert eng._time_advanced_obs(reopened, delay=2, time_per_chunk=0.05) is reopened
-    assert pred.calls == 0
+    assert pred.calls == calls_before  # no predictor work after the latch
 
 
 def test_gate_disabled_keeps_predicting_after_close():

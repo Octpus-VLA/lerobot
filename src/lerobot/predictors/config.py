@@ -100,13 +100,19 @@ class PredictorConfig:
     # the belt. Once the gripper closes around it the cube moves *with the arm*,
     # so continuing to shift it corrupts the frame and confuses the place phase.
     # When ``gate_on_grasp`` is set, the RTC engine watches ``gate_gripper_key``
-    # in the observation and, the moment it drops below ``gate_gripper_closed``
-    # (robot 0..100 scale, 0 = fully closed, open ~70), latches the predictor OFF
-    # for the rest of the episode (the latch clears on ``reset()``). Set
+    # in the observation (robot 0..100 scale, 0 = fully closed, open ~70) for a
+    # grasp, defined as an *open-then-close* transition: the gate only arms after
+    # the gripper first opens past ``gate_gripper_open`` (the approach open), and
+    # then latches the predictor OFF the moment it drops below
+    # ``gate_gripper_closed`` (closing on the cube). Requiring the open first is
+    # what stops the latch from firing at episode start, where the home pose
+    # already has the gripper closed (``gripper.pos`` ~0) before any grasp. The
+    # latch holds for the rest of the episode and clears on ``reset()``. Set
     # ``gate_on_grasp=False`` to keep predicting for the whole episode (the
     # pre-gate behaviour).
     gate_on_grasp: bool = True
     gate_gripper_key: str = "gripper.pos"
+    gate_gripper_open: float = 55.0
     gate_gripper_closed: float = 50.0
     # latent_warp only: a patch is treated as cube when its fractional cube
     # coverage exceeds this threshold (0.0 -> any overlap counts).
@@ -128,6 +134,13 @@ class PredictorConfig:
             raise ValueError(f"lead_s must be >= 0, got {self.lead_s}")
         if not 0 <= self.gate_gripper_closed <= 100:
             raise ValueError(f"gate_gripper_closed must be in [0, 100], got {self.gate_gripper_closed}")
+        if not 0 <= self.gate_gripper_open <= 100:
+            raise ValueError(f"gate_gripper_open must be in [0, 100], got {self.gate_gripper_open}")
+        if self.gate_gripper_open < self.gate_gripper_closed:
+            raise ValueError(
+                "gate_gripper_open must be >= gate_gripper_closed (open-then-close arming), "
+                f"got open={self.gate_gripper_open} closed={self.gate_gripper_closed}"
+            )
         if not 0 <= self.latent_mask_threshold < 1:
             raise ValueError(f"latent_mask_threshold must be in [0, 1), got {self.latent_mask_threshold}")
         if self.flow_algorithm not in ("dis", "farneback"):
