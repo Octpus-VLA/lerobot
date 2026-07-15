@@ -30,7 +30,7 @@ import draccus
 
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
-from lerobot.predictors import PredictorConfig
+from lerobot.predictors import PredictorConfig, SupervisorConfig
 from lerobot.processor import PolicyProcessorPipeline
 
 from ..robot_wrapper import ThreadSafeRobot
@@ -91,6 +91,12 @@ class RTCInferenceConfig(InferenceEngineConfig):
     # set the overhead camera via ``--inference.predictor.camera=overall``.
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
 
+    # Optional Tier 2 supervisor (see CLAUDE.md): event-triggered early replan
+    # from a camera watching for the cube's imminent arrival (default "front",
+    # the eye-in-hand view). Disabled by default; enable with
+    # ``--inference.supervisor.enabled=true``.
+    supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
+
 
 # ---------------------------------------------------------------------------
 # Factory
@@ -144,6 +150,7 @@ def create_inference_engine(
             compile_warmup_inferences=compile_warmup_inferences,
             rtc_queue_threshold=config.queue_threshold,
             predictor_config=config.predictor,
+            supervisor_config=config.supervisor,
             shutdown_event=shutdown_event,
         )
     raise ValueError(f"Unknown inference engine type: {type(config).__name__}")

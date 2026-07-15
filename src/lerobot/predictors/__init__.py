@@ -21,7 +21,7 @@ is the training-free image-edit baseline used to synthesise that frame.
 """
 
 from .base import PredictorOutput
-from .config import CubePredictorConfig, PredictorConfig, PredictorMode
+from .config import CubePredictorConfig, PredictorConfig, PredictorMode, SupervisorConfig
 from .cube_predictor import CubePredictor
 from .latent_warp import (
     make_flow_token_warp_fn,
@@ -41,6 +41,7 @@ __all__ = [
     "PredictorConfig",
     "PredictorMode",
     "PredictorOutput",
+    "SupervisorConfig",
     "make_flow_token_warp_fn",
     "make_token_warp_fn",
     "mask_to_token_grid",

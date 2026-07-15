@@ -116,3 +116,39 @@ class PredictorConfig:
         from .optical_flow import DenseFlowEstimator
 
         return DenseFlowEstimator(algorithm=self.flow_algorithm)
+
+
+@dataclass
+class SupervisorConfig:
+    """Tier 2 (project term, see CLAUDE.md): event-triggered early replan.
+
+    Independent of ``PredictorConfig`` (Tier 3's time-advance predictor) — this
+    watches its own camera (by default the eye-in-hand "front" view, since a
+    visible cube there means it's imminently within reach, unlike the overhead
+    "overall"/"overview" camera which sees it from much farther away) every RTC
+    poll tick, regardless of queue state. When the cube is detected visible in
+    that frame, the RTC loop's replan gate uses ``triggered_queue_threshold``
+    instead of the normal (lower/more patient) ``rtc_queue_threshold`` for that
+    tick, so it replans sooner than Tier 1's queue-only trigger would. Disabled
+    by default -> existing Tier 1-only behaviour is unchanged.
+    """
+
+    enabled: bool = False
+    camera: str = "front"
+    # Queue size (in queued action steps) below which the RTC loop replans, once
+    # this supervisor has fired. Must be >= the engine's normal
+    # rtc_queue_threshold to actually trigger *earlier* replanning, not later.
+    triggered_queue_threshold: int = 45
+    cube: CubePredictorConfig = field(default_factory=CubePredictorConfig)
+
+    def __post_init__(self):
+        if self.enabled and not self.camera:
+            raise ValueError("camera must be set when the supervisor is enabled")
+        if self.triggered_queue_threshold < 0:
+            raise ValueError(
+                f"triggered_queue_threshold must be >= 0, got {self.triggered_queue_threshold}"
+            )
+
+    def make(self) -> CubePredictor:
+        """Instantiate the cube detector callable described by this config."""
+        return self.cube.make()

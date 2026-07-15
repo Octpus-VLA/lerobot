@@ -38,6 +38,7 @@ from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.predictors import (
     PredictorConfig,
+    SupervisorConfig,
     make_flow_token_warp_fn,
     make_token_warp_fn,
     shift_cube_in_frame,
@@ -112,6 +113,7 @@ class RTCInferenceEngine(InferenceEngine):
         compile_warmup_inferences: int = 2,
         rtc_queue_threshold: int = 30,
         predictor_config: PredictorConfig | None = None,
+        supervisor_config: SupervisorConfig | None = None,
         shutdown_event: Event | None = None,
     ) -> None:
         self._policy = policy
@@ -161,6 +163,27 @@ class RTCInferenceEngine(InferenceEngine):
                 "RTC overhead predictor enabled: camera=%s mode=%s (time-advanced observation)",
                 predictor_config.camera,
                 self._predictor_mode,
+            )
+
+        # Optional Tier 2 supervisor (see CLAUDE.md): an independent cube-visibility
+        # check on its own camera (default "front", the eye-in-hand view) that, when
+        # triggered, replaces rtc_queue_threshold with a more eager
+        # (higher/earlier-firing) threshold for that tick. Disabled by default ->
+        # behaviour is unchanged (Tier 1's queue-only trigger still applies).
+        self._supervisor_config = supervisor_config
+        self._supervisor = None
+        self._supervisor_camera: str | None = None
+        self._supervisor_triggered_threshold: int | None = None
+        if supervisor_config is not None and supervisor_config.enabled:
+            self._supervisor_camera = supervisor_config.camera
+            self._supervisor_triggered_threshold = supervisor_config.triggered_queue_threshold
+            self._supervisor = supervisor_config.make()
+            logger.info(
+                "RTC Tier 2 supervisor enabled: camera=%s triggered_queue_threshold=%d "
+                "(normal rtc_queue_threshold=%d)",
+                supervisor_config.camera,
+                supervisor_config.triggered_queue_threshold,
+                rtc_queue_threshold,
             )
 
         self._action_queue: ActionQueue | None = None
@@ -275,6 +298,8 @@ class RTCInferenceEngine(InferenceEngine):
                 self._flow_estimator = self._predictor_config.make_flow()
             else:
                 self._predictor = self._predictor_config.make()
+        if self._supervisor_config is not None and self._supervisor_config.enabled:
+            self._supervisor = self._supervisor_config.make()
 
     # ------------------------------------------------------------------
     # Action production (called from main thread)
@@ -444,7 +469,13 @@ class RTCInferenceEngine(InferenceEngine):
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
 
-                if queue.qsize() <= self._rtc_queue_threshold:
+                replan_threshold = self._rtc_queue_threshold
+                if self._supervisor is not None:
+                    frame = obs.get(self._supervisor_camera)
+                    if frame is not None and self._supervisor(frame).target_visible:
+                        replan_threshold = self._supervisor_triggered_threshold
+
+                if queue.qsize() <= replan_threshold:
                     try:
                         current_time = time.perf_counter()
                         idx_before = queue.get_action_index()
