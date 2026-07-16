@@ -152,6 +152,18 @@ class SupervisorConfig:
     # this supervisor has fired. Must be >= the engine's normal
     # rtc_queue_threshold to actually trigger *earlier* replanning, not later.
     triggered_queue_threshold: int = 45
+    # Once triggered, skip the Tier 3 predictor's time-advance for that tick (the
+    # policy sees the real current frame instead of a predictively-shifted one).
+    # Once the cube is imminently within reach, "predicting ahead" overshoots —
+    # the real current position matters more than the ~latency-ahead extrapolation
+    # at that point. True by default; only relevant if a PredictorConfig is also
+    # enabled (no-op otherwise).
+    disable_predictor_on_trigger: bool = True
+    # Once triggered, use this instead of rtc_config.execution_horizon for that
+    # tick's prev-actions normalization — a shorter horizon commits to fewer
+    # steps per chunk, so the engine re-observes/replans more often right when it
+    # matters most. None (default) leaves execution_horizon unchanged.
+    triggered_execution_horizon: int | None = None
     cube: CubePredictorConfig = field(default_factory=CubePredictorConfig)
 
     def __post_init__(self):
@@ -160,6 +172,10 @@ class SupervisorConfig:
         if self.triggered_queue_threshold < 0:
             raise ValueError(
                 f"triggered_queue_threshold must be >= 0, got {self.triggered_queue_threshold}"
+            )
+        if self.triggered_execution_horizon is not None and self.triggered_execution_horizon < 1:
+            raise ValueError(
+                f"triggered_execution_horizon must be >= 1, got {self.triggered_execution_horizon}"
             )
 
     def make(self) -> CubePredictor:

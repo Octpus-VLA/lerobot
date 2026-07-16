@@ -178,16 +178,24 @@ class RTCInferenceEngine(InferenceEngine):
         self._supervisor = None
         self._supervisor_camera: str | None = None
         self._supervisor_triggered_threshold: int | None = None
+        self._supervisor_disable_predictor: bool = True
+        self._supervisor_triggered_execution_horizon: int | None = None
         if supervisor_config is not None and supervisor_config.enabled:
             self._supervisor_camera = supervisor_config.camera
             self._supervisor_triggered_threshold = supervisor_config.triggered_queue_threshold
+            self._supervisor_disable_predictor = supervisor_config.disable_predictor_on_trigger
+            self._supervisor_triggered_execution_horizon = supervisor_config.triggered_execution_horizon
             self._supervisor = supervisor_config.make()
             logger.info(
                 "RTC Tier 2 supervisor enabled: camera=%s triggered_queue_threshold=%d "
-                "(normal rtc_queue_threshold=%d)",
+                "(normal rtc_queue_threshold=%d) disable_predictor_on_trigger=%s "
+                "triggered_execution_horizon=%s (normal execution_horizon=%d)",
                 supervisor_config.camera,
                 supervisor_config.triggered_queue_threshold,
                 rtc_queue_threshold,
+                supervisor_config.disable_predictor_on_trigger,
+                supervisor_config.triggered_execution_horizon,
+                rtc_config.execution_horizon,
             )
 
         self._action_queue: ActionQueue | None = None
@@ -324,7 +332,7 @@ class RTCInferenceEngine(InferenceEngine):
     # Overhead cube-position prediction (optional)
     # ------------------------------------------------------------------
 
-    def _time_advanced_obs(self, obs: dict, delay: int, time_per_chunk: float) -> dict:
+    def _time_advanced_obs(self, obs: dict, delay: int, time_per_chunk: float, skip: bool = False) -> dict:
         """Advance the cube in the RGB frame by the effective lead (``image_shift``).
 
         Runs the cube predictor on the configured camera, extrapolates the cube to
@@ -336,10 +344,12 @@ class RTCInferenceEngine(InferenceEngine):
         window and the arm's reach (see :class:`PredictorConfig`). The latent modes
         advance in feature space instead (:meth:`_latent_warp_context`), so this is a
         no-op for them. Falls back to the original ``obs`` when disabled, the frame is
-        missing, the cube is not tracked yet, or the effective lead is zero.
+        missing, the cube is not tracked yet, the effective lead is zero, or ``skip``
+        is set (Tier 2 supervisor fired — see ``SupervisorConfig.disable_predictor_on_trigger``:
+        once the cube is imminently within reach, predicting further ahead overshoots).
         """
         lead_s = delay * time_per_chunk + self._predictor_lead_s
-        if self._predictor is None or self._predictor_mode != "image_shift" or lead_s <= 0:
+        if skip or self._predictor is None or self._predictor_mode != "image_shift" or lead_s <= 0:
             return obs
         frame = obs.get(self._predictor_camera)
         if frame is None:
@@ -357,17 +367,20 @@ class RTCInferenceEngine(InferenceEngine):
         advanced[self._predictor_camera] = shifted
         return advanced
 
-    def _latent_warp_context(self, obs: dict, delay: int, time_per_chunk: float, preprocessed: dict):
+    def _latent_warp_context(
+        self, obs: dict, delay: int, time_per_chunk: float, preprocessed: dict, skip: bool = False
+    ):
         """Context manager that advances the cube in feature space for one inference.
 
         For ``latent_warp`` / ``latent_flow``, builds a per-image patch-token warp from
         the predictor-camera frame and installs it via ``policy.set_latent_warp`` for
         the duration of one ``predict_action_chunk``. Returns a no-op context for other
-        modes, when the policy lacks the hook, or when the warp can't be built (it must
-        never crash the RTC loop).
+        modes, when the policy lacks the hook, when the warp can't be built (it must
+        never crash the RTC loop), or when ``skip`` is set (Tier 2 supervisor fired —
+        see ``_time_advanced_obs``'s ``skip`` docstring for why).
         """
         lead_s = delay * time_per_chunk + self._predictor_lead_s
-        if self._predictor_mode not in ("latent_warp", "latent_flow") or lead_s <= 0:
+        if skip or self._predictor_mode not in ("latent_warp", "latent_flow") or lead_s <= 0:
             return nullcontext()
         if not hasattr(self._policy, "set_latent_warp"):
             return nullcontext()
@@ -478,9 +491,11 @@ class RTCInferenceEngine(InferenceEngine):
                     continue
 
                 replan_threshold = self._rtc_queue_threshold
+                supervisor_triggered = False
                 if self._supervisor is not None:
                     frame = obs.get(self._supervisor_camera)
                     if frame is not None and self._supervisor(frame).target_visible:
+                        supervisor_triggered = True
                         replan_threshold = self._supervisor_triggered_threshold
 
                 if queue.qsize() <= replan_threshold:
@@ -492,9 +507,15 @@ class RTCInferenceEngine(InferenceEngine):
                         latency = latency_tracker.max()
                         delay = math.ceil(latency / time_per_chunk) if latency else 0
 
+                        # Once the Tier 2 supervisor has fired, stop predicting further
+                        # ahead of the cube (see SupervisorConfig.disable_predictor_on_trigger) —
+                        # it's imminently within reach, so the real current frame matters
+                        # more than a latency/lead-ahead extrapolation.
+                        skip_predictor = supervisor_triggered and self._supervisor_disable_predictor
+
                         # Advance the cube forward by the inference latency (PE gap)
                         # so the policy plans against the cube's execution-time pose.
-                        inference_obs = self._time_advanced_obs(obs, delay, time_per_chunk)
+                        inference_obs = self._time_advanced_obs(obs, delay, time_per_chunk, skip=skip_predictor)
                         obs_batch = build_dataset_frame(self._hw_features, inference_obs, prefix="observation")
                         obs_batch = prepare_observation_for_inference(
                             obs_batch, policy_device, self._task, self._robot.robot_type
@@ -518,12 +539,21 @@ class RTCInferenceEngine(InferenceEngine):
                                         policy_device=policy_device,
                                     )
 
+                        # Once triggered, commit to a shorter execution horizon (fewer
+                        # steps per chunk) so the arm re-observes/replans more often
+                        # through the final approach (SupervisorConfig.triggered_execution_horizon).
+                        execution_horizon = self._rtc_config.execution_horizon
+                        if supervisor_triggered and self._supervisor_triggered_execution_horizon is not None:
+                            execution_horizon = self._supervisor_triggered_execution_horizon
+
                         if prev_actions is not None:
                             prev_actions = _normalize_prev_actions_length(
-                                prev_actions, target_steps=self._rtc_config.execution_horizon
+                                prev_actions, target_steps=execution_horizon
                             )
 
-                        with self._latent_warp_context(obs, delay, time_per_chunk, preprocessed):
+                        with self._latent_warp_context(
+                            obs, delay, time_per_chunk, preprocessed, skip=skip_predictor
+                        ):
                             actions = self._policy.predict_action_chunk(
                                 preprocessed, inference_delay=delay, prev_chunk_left_over=prev_actions
                             )
