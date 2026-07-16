@@ -32,6 +32,12 @@ class DatasetConfig:
     root: str | None = None
     episodes: list[int] | None = None
     image_transforms: ImageTransformsConfig = field(default_factory=ImageTransformsConfig)
+    # Std-dev of zero-mean Gaussian noise added to observation.state at read time
+    # (sim2real robustness for proprioception, alongside image_transforms — real
+    # encoders/joint readback aren't noiseless the way sim state is). 0.0 (default)
+    # disables it; state is in the policy's native units (degrees for SO-101), so
+    # e.g. 0.5 is +-0.5deg-ish jitter, not a fraction of range.
+    state_noise_std: float = 0.0
     revision: str | None = None
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_video_backend)

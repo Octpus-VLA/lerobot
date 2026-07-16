@@ -161,8 +161,22 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):  # type: igno
         return None
 
     def _save_pretrained(self, save_directory: Path) -> None:
-        with open(save_directory / CONFIG_NAME, "w") as f, draccus.config_type("json"):
+        # draccus>=0.11.6's dump() omits the ChoiceRegistry discriminator key (`type`
+        # is a computed @property, not a dataclass field, so the generic field-based
+        # dump never sees it) even though parse()/from_pretrained() requires it to
+        # pick the right subclass on load. Without this, every config saved under
+        # 0.11.6 fails to load with "Couldn't find a choice class for ...". Inject it
+        # explicitly so save/load stays symmetric regardless of draccus's dump
+        # behavior for polymorphic dataclasses.
+        config_path = save_directory / CONFIG_NAME
+        with open(config_path, "w") as f, draccus.config_type("json"):
             draccus.dump(self, f, indent=4)
+        with open(config_path) as f:
+            data = json.load(f)
+        if "type" not in data:
+            data["type"] = self.type
+            with open(config_path, "w") as f:
+                json.dump(data, f, indent=4)
 
     @classmethod
     def from_pretrained(

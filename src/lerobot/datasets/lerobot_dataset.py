@@ -51,6 +51,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         episodes: list[int] | None = None,
         episode_filter: Callable[[dict], bool] | None = None,
         image_transforms: Callable | None = None,
+        state_noise_std: float = 0.0,
         delta_timestamps: dict[str, list[float]] | None = None,
         tolerance_s: float = 1e-4,
         revision: str | None = None,
@@ -203,6 +204,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self._requested_root = Path(root) if root else None
         self.reader = None
         self.set_image_transforms(image_transforms)
+        self.state_noise_std = state_noise_std
         self.delta_timestamps = delta_timestamps
         self.tolerance_s = tolerance_s
         self.revision = revision if revision else CODEBASE_VERSION
@@ -248,6 +250,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             delta_timestamps=delta_timestamps,
             image_transforms=image_transforms,
             return_uint8=self._return_uint8,
+            state_noise_std=state_noise_std,
         )
 
         # Load actual data
@@ -515,6 +518,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
         """Remove the transform applied to visual observations."""
         self.set_image_transforms(None)
 
+    def set_state_noise_std(self, state_noise_std: float) -> None:
+        """Replace the std-dev of Gaussian noise added to observation.state at read
+        time (sim2real robustness, mirrors set_image_transforms). 0.0 disables it."""
+        self.state_noise_std = state_noise_std
+        if self.reader is not None:
+            self.reader._state_noise_std = state_noise_std
+
     # ── Hub methods (stay on facade) ──────────────────────────────────
 
     def push_to_hub(
@@ -708,6 +718,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.revision = None
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
+        obj.state_noise_std = 0.0
         obj.delta_timestamps = None
         obj.episodes = None
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
@@ -802,6 +813,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.revision = revision if revision else CODEBASE_VERSION
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
+        obj.state_noise_std = 0.0
         obj.delta_timestamps = None
         obj.episodes = None
         obj._video_backend = video_backend if video_backend else get_safe_default_video_backend()
